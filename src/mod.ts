@@ -11,6 +11,10 @@ const INITIAL_LAST_DELAY = 3; // seconds
 
 function pause(seconds: number, signal?: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error("Request aborted while waiting between retries"));
+            return;
+        }
         const handle = setTimeout(() => {
             signal?.removeEventListener("abort", abort);
             resolve();
@@ -146,10 +150,24 @@ export function autoRetry(options?: Partial<AutoRetryOptions>): Transformer {
             return res;
         }
 
-        let result: ReturnType<typeof prev> | undefined = undefined;
-        do {
-            let retry = false;
-            result = await call();
+        while (true) {
+            const result = await call();
+            if (result.ok) return result;
+            const willRetry =
+                (typeof result.parameters?.retry_after === "number" &&
+                    result.parameters.retry_after <= maxDelay) ||
+                (typeof result.parameters?.migrate_to_chat_id === "number" &&
+                    typeof payload === "object" && payload !== null &&
+                    "chat_id" in payload &&
+                    typeof payload.chat_id === "number" &&
+                    !rethrowChatMigrationErrors) ||
+                (result.error_code >= 500 && !rethrowInternalServerErrors);
+            if (!willRetry) return result;
+            // Do not wait between retries when no attempt is left, and do
+            // not retry a request that was aborted in the meantime. The
+            // pause below rejects right away for an aborted signal.
+            if (remainingAttempts <= 0) return result;
+            remainingAttempts--;
 
             if (
                 typeof result.parameters?.retry_after === "number" &&
@@ -160,7 +178,6 @@ export function autoRetry(options?: Partial<AutoRetryOptions>): Transformer {
                 );
                 await pause(result.parameters.retry_after, signal);
                 nextDelay = INITIAL_LAST_DELAY;
-                retry = true;
             } else if (
                 typeof result.parameters?.migrate_to_chat_id === "number" &&
                 typeof payload === "object" && payload !== null &&
@@ -175,7 +192,11 @@ export function autoRetry(options?: Partial<AutoRetryOptions>): Transformer {
                     chat_id: result.parameters.migrate_to_chat_id,
                 };
                 nextDelay = INITIAL_LAST_DELAY;
-                retry = true;
+                if (signal?.aborted) {
+                    throw new Error(
+                        "Request aborted while waiting between retries",
+                    );
+                }
             } else if (
                 result.error_code >= 500 &&
                 !rethrowInternalServerErrors
@@ -184,10 +205,7 @@ export function autoRetry(options?: Partial<AutoRetryOptions>): Transformer {
                     `Hit internal server error, will retry '${method}' after ${nextDelay} seconds`,
                 );
                 await backoff();
-                retry = true;
             }
-            if (!retry) return result;
-        } while (!result.ok && remainingAttempts-- > 0);
-        return result;
+        }
     };
 }
